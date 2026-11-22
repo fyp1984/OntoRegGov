@@ -14,6 +14,9 @@ app/data/*.ttl
 # 数据库备份（含内部 PG dump，不入库）
 backups/
 
+# 项目文档（本地维护，不入库）
+docs/
+
 # 运行时上传与预览（用户证据附件 / 站点预览）
 app/data/evidence_uploads/
 app/data/site-preview/

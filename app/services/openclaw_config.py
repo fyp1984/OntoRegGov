@@ -87,3 +87,51 @@ def render_config(home: Path, *, force: bool = False) -> Path:
     except Exception:  # noqa: BLE001
         pass
     return cfg_path
+
+
+def sync_llm_from_settings(home: Path) -> bool:
+    """把设置页保存的 LLM 配置（app.db.llm_settings）同步进 openclaw.json。
+
+    背景：渲染只认环境变量，而用户在「设置 → 模型服务配置」保存的密钥存运行库；
+    不同步则智能体网关永远用不到界面配的密钥。gateway 监视配置文件热重载，
+    改完即生效、无需重启。返回是否发生了实际写入。永不抛错。
+    """
+    cfg_path = home / CONFIG_NAME
+    try:
+        from .. import settings_store
+        llm = settings_store.get_runtime_llm()
+        base, key, model = llm.get("base_url"), llm.get("api_key"), llm.get("model")
+        if not (key and cfg_path.exists()):
+            return False
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        providers = (cfg.get("models") or {}).get("providers") or {}
+        if not providers:
+            return False
+        # 同步到第一个 provider（本部署唯一 provider：qwen）
+        pname = next(iter(providers))
+        p = providers[pname]
+        changed = False
+        if base and p.get("baseUrl") != base:
+            p["baseUrl"] = base
+            changed = True
+        if key and p.get("apiKey") != key:
+            p["apiKey"] = key
+            changed = True
+        if model:
+            for m in p.get("models") or []:
+                if m.get("id") != model:
+                    m["id"] = model
+                    m["name"] = model
+                    changed = True
+            dflt = (cfg.get("agents") or {}).get("defaults") or {}
+            want = f"{pname}/{model}"
+            if dflt.get("model") and dflt.get("model") != want:
+                dflt["model"] = want
+                changed = True
+        if not changed:
+            return False
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8")
+        return True
+    except Exception:  # noqa: BLE001 — 同步失败不阻断（网关继续用既有配置）
+        return False

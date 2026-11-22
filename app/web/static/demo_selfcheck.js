@@ -38,6 +38,11 @@
     assignOverride: function(id, code){ return API.task(id) + '/assignments/' + encodeURIComponent(code); },
     evidence:     function(id){ return API.task(id) + '/evidence'; },
     signoff:      function(id){ return API.task(id) + '/signoff'; },
+    // 行业档案删除 / 智能体逐项自动执行
+    industryDel:  function(code){ return API.industries + '/' + encodeURIComponent(code); },
+    agentConfig:  function(id){ return API.task(id) + '/agent-config'; },
+    agentRun:     function(id){ return API.task(id) + '/agent-run'; },
+    agentRunGet:  function(rid){ return '/api/selfcheck/agent-runs/' + encodeURIComponent(rid); },
     // 复查复检 / 报告 / 进度（复用既有后端服务，端点不做改动）
     findings:       function(id){ return API.task(id) + '/findings'; },
     remediations:   function(id){ return API.task(id) + '/remediations'; },
@@ -146,8 +151,35 @@
     // 顶层页签
     tab:'run',
     sub:'items',
-    createdTaskId:null
+    createdTaskId:null,
+    // 智能体逐项执行
+    agentRun:null,        // 当前任务最近一次运行态
+    agentPoll:null,       // 轮询 timer
+    agentBusy:false,      // 是否有进行中的运行
+    agentDir:''           // 证据目录（可改，默认取 agent-config）
   };
+
+  // ---------- 权限辅助（与后端 _task_access 同口径，仅用于界面收敛） ----------
+  function sess(){ return S.session || {}; }
+  function myAcct(){ return sess().account || ''; }
+  function hasCap(c){ return (sess().capabilities||[]).indexOf(c) >= 0; }
+  function isSysAdmin(){ return (sess().roles||[]).indexOf('sys_admin') >= 0; }
+  function canWriteTask(t){
+    if (!t || !myAcct()) return false;
+    if (isSysAdmin()) return true;
+    if (myAcct() === t.owner || myAcct() === t.createdBy) return true;
+    return (t.assignees||[]).indexOf(myAcct()) >= 0;
+  }
+  function canManageTask(t){
+    if (!t) return false;
+    if (isSysAdmin()) return true;
+    if (myAcct() === t.owner || myAcct() === t.createdBy) return true;
+    const rs = sess().roles||[];
+    return rs.some(r => ['l0_lead','manager','l1_review'].indexOf(r) >= 0);
+  }
+  function canSignoff(){
+    return isSysAdmin() || hasCap('selfcheck.signoff');
+  }
 
   // ---------- 小工具 ----------
   const attr = s => DZ.esc(s);
@@ -279,16 +311,22 @@
     DZ.tabs('#dsc_tabs', TABS, S.tab, function(key){ switchTab(key); });
   }
   function switchTab(key){
+    const prevScope = tabScope(S.tab);
     S.tab = key;
     renderTabs();
     renderPane();
+    // 视角随页签切换（执行=我的待办 / 复检·历史=管理侧∪我的）：口径变化则重拉列表
+    if (tabScope(key) !== prevScope) loadTasks().then(function(){ if (S.tab === key) renderPane(); });
+  }
+  function tabScope(tab){
+    return tab === 'recheck' ? 'recheck' : (tab === 'history' ? 'history' : 'run');
   }
   // 各页签的引导说明：一句话讲清本页签要做什么、按什么顺序做
   const PANE_GUIDE = {
     profile: '<b>行业档案</b>：先建行业档案，确定机构类型、业务条线、敏感数据类型与依据文号侧重，作为行业化自查清单的生成基准。',
-    create:  '<b>新建自查任务</b>：填写机构、周期、阶段与依据文件，勾选自查条线后创建任务，再前往「执行自查」。',
-    run:     '<b>执行自查</b>：选择任务进入工作台，依次完成 检查项明细 → 责任分配 → 证据与签署 → 任务级判定。',
-    recheck: '<b>复查复检</b>：对已提交任务登记问题、创建整改任务、发起复检，并比对复检前后差异。',
+    create:  '<b>新建自查任务</b>：填写机构、周期、阶段与依据文件，指定负责人与协办后创建；任务即流转至负责人待办（各层级仅见本级任务），再前往「执行自查」处理。',
+    run:     '<b>执行自查</b>：此处只列<b>我负责或协办</b>的任务（执行侧待办）；进入工作台依次完成 检查项明细 → 责任分配 → 证据与签署 → 任务级判定。牵头人创建并指派的任务会出现在被指派人的待办中。',
+    recheck: '<b>复查复检</b>：管理侧视角（本层级及下级任务 ∪ 我负责/协办），对已提交任务登记问题、创建整改任务、发起复检，并比对复检前后差异。',
     history: '<b>历史审计</b>：查看已闭环任务的历史结论与报告，供审计追溯；进行中的任务请到「执行自查」。'
   };
   function renderPane(){
@@ -332,6 +370,9 @@
   }
   async function loadTasks(){
     const qs = [];
+    // 视角：执行自查=我的待办（负责人/协办）；复查复检/历史审计=管理侧层级视角∪我的
+    const scope = S.tab === 'recheck' ? 'recheck' : (S.tab === 'history' ? 'history' : 'run');
+    qs.push('scope=' + scope);
     if (S.session && S.session.account) qs.push('account=' + encodeURIComponent(S.session.account));
     if (S.filterIndustry) qs.push('industry=' + encodeURIComponent(S.filterIndustry));
     const res = await DZ.get(API.tasks + (qs.length ? '?' + qs.join('&') : ''));
@@ -365,9 +406,11 @@
       return;
     }
     S.detail = detail; S.items = (items && items.items) || [];
+    S.agentRun = (items && items.agentRun) || null;
     S.verdict = (verdict && !verdict.error) ? verdict : null;
     S.assignments = (assignments && !assignments.error) ? assignments : null;
     await Promise.all([loadEvidence(taskId), loadSignoff(taskId)]);
+    if (S.agentRun && S.agentRun.status === 'running') startAgentPoll();
   }
   async function loadEvidence(taskId){
     const res = await DZ.get(API.evidence(taskId));
@@ -470,7 +513,8 @@
     if (count) count.textContent = '共 ' + rows.length + ' 个任务';
     if (!rows.length){
       const emptyText = scope === 'history' ? '当前筛选条件下暂无已闭环的自查历史'
-        : (scope === 'recheck' ? '当前筛选条件下暂无可复检任务' : '当前筛选条件下暂无自查任务');
+        : (scope === 'recheck' ? '当前筛选条件下暂无可复检任务'
+           : '暂无由我负责或协办的自查任务（牵头创建并指派后，任务会流转到被指派人这里）');
       list.innerHTML = DZ.empty(emptyText,
         '<button data-act="goto-create" title="新建自查任务">新建自查任务</button>');
       return;
@@ -514,14 +558,14 @@
     box.innerHTML = taskFilterBar() + smartPrecheckCard() +
       '<div class="card">' +
         '<div class="row" style="justify-content:space-between">' +
-          '<h3>进行中的自查任务</h3>' +
+          '<h3>我的自查待办（我负责 / 协办）</h3>' +
           '<span class="row" style="gap:8px">' +
             '<span id="dsc_taskcount" class="muted"></span>' +
             '<button class="ghost" data-act="query-tasks" title="重新查询任务列表">查询</button>' +
             '<button data-act="goto-create" title="新建自查任务">新建自查任务</button>' +
           '</span>' +
         '</div>' +
-        '<p class="muted">选择一条任务进入执行工作台，逐项登记检查项、分配责任、归集证据并形成任务级判定。</p>' +
+        '<p class="muted">各层级仅见本级任务：这里只列由我负责或协办的任务。牵头创建指派后自动流转到被指派人；管理侧请走「复查复检」「历史审计」。</p>' +
         '<div id="dsc_tasklist" style="max-height:58vh;overflow:auto"></div>' +
       '</div>';
     renderTaskList('#dsc_tasklist', 'run');
@@ -594,36 +638,116 @@
       return '<div class="card">' + DZ.empty('该任务暂无检查项记录',
         '<button class="ghost" data-act="reload-items" title="重新加载检查项明细">重新加载</button>') + '</div>';
     }
-    return '<div class="card"><h3>检查项明细（共 '+S.items.length+' 项）</h3></div>' +
+    return agentBarHtml() +
+      '<div class="card"><h3>检查项明细（共 '+S.items.length+' 项）</h3></div>' +
       S.items.map(itemCard).join('');
+  }
+
+  // 智能体自动执行工具条：与「智能预检」同一条 OpenClaw 流水线，按任务逐项执行并自动回写
+  function agentBarHtml(){
+    const r = S.agentRun;
+    const can = canWriteTask(S.detail);
+    const running = r && r.status === 'running';
+    const statusHtml = !r ? '<span class="muted">尚未执行过智能体自查</span>'
+      : '<span class="badge b-'+(r.status==='done'?'ok':r.status==='error'?'bad':'warn')+'">' +
+        (r.status==='running'?'智能体执行中':r.status==='done'?'上次执行完成':'上次执行中断')+'</span> ' +
+        '<span class="muted">进度 '+DZ.number(r.done)+'/'+DZ.number(r.total)+
+        (r.fileCount?('　证据文件 '+r.fileCount+' 个'):'')+
+        (r.startedAt?('　发起于 '+DZ.date(r.startedAt)):'')+'</span>' +
+        (r.error?DZ.banner('warn', r.error):'') +
+        (r.status==='done'?('<div class="row" style="gap:10px;margin-top:6px"><button class="ghost" data-act="agent-report" title="导出本次智能体自查 PDF 报告">导出智能体报告（PDF）</button></div>'):'');
+    const dirHtml = '<div class="row" style="margin-top:8px;gap:8px">' +
+      '<span class="muted" style="flex:0 0 auto">证据目录</span>' +
+      '<input id="ag_dir" value="'+attr(S.agentDir || (r && r.dir) || '')+'" style="flex:1" ' +
+      'placeholder="本地或共享盘目录，留空用默认 samples/selfcheck-evidence"></div>';
+    return '<div class="card" style="border-left:3px solid var(--brand)">' +
+      '<div class="row" style="justify-content:space-between">' +
+        '<h3 style="margin:0">智能体自动执行</h3>' +
+        (can ? (running
+          ? '<button disabled>执行中…</button>'
+          : '<button data-act="agent-run-all" title="由智能体逐项取证研判并自动回写全部检查项">全部项目自动执行</button>')
+          : '<span class="muted">仅任务负责人/协办可发起</span>') +
+      '</div>' +
+      '<p class="muted">与「智能预检」同一智能体流水线：逐项下发取证+判定任务书，智能体自主读取证据目录并回写检查项（符合/部分符合/不符合/需补充）。低置信与失败项自动转人工。</p>' +
+      '<div>'+statusHtml+'</div>' + dirHtml +
+    '</div>';
+  }
+
+  function startAgentPoll(){
+    stopAgentPoll();
+    S.agentPoll = setTimeout(pollAgentRun, 4000);
+  }
+  function stopAgentPoll(){
+    if (S.agentPoll){ clearTimeout(S.agentPoll); S.agentPoll = null; }
+  }
+  async function pollAgentRun(){
+    const rid = S.agentRun && S.agentRun.runId;
+    if (!rid || !S.selTaskId) return;
+    const d = await DZ.get(API.agentRunGet(rid), { delay:false });
+    if (!d || d.error){ stopAgentPoll(); return; }
+    S.agentRun = d;
+    if (d.status === 'running'){
+      const box = $('#dsc_subpane');
+      if (box && S.sub === 'items'){ box.innerHTML = renderDetailHeader() + subBody(); }
+      startAgentPoll();
+      return;
+    }
+    stopAgentPoll();
+    // 执行结束：刷新任务包（检查项已被智能体逐项回写）
+    await loadTaskBundle(S.selTaskId);
+    if (S.tab === 'run' && S.sub === 'items') renderSub();
+    loadTasks();
+    DZ.toast(d.status==='done' ? '智能体已完成逐项自查，结果已回写检查项' : '智能体执行中断：'+(d.error||''), d.status==='done'?'ok':'bad');
   }
 
   function itemCard(it){
     const code = it.checkCode;
+    const can = canWriteTask(S.detail);
     // 后端 POST /items 在未回传 lineCode/status 时会读取不存在的列而报错，
     // 故此处将既有 lineCode/status 随表单一并回传（值来自后端真实返回，不伪造）。
+    const dis = can ? '' : ' disabled title="仅任务负责人/协办可保存"';
     return '<div class="card" data-item="'+attr(code)+'" data-line="'+attr(it.lineCode||'')+'" data-status="'+attr(it.status||'')+'" style="padding:14px 16px">' +
       '<div class="row" style="justify-content:space-between">' +
         '<div class="row" style="gap:8px">' +
           '<span class="dz-tag-soft">'+attr(code)+'</span>' + DZ.statusBadge(it.status) +
           '<span class="pill">'+attr(lineLabelOf(it.lineCode))+'</span>' +
+          (it.agent ? '<span class="badge b-unk">智能体研判</span>' : '') +
         '</div>' +
         '<span class="muted">更新于 '+DZ.date(it.updatedAt)+'</span>' +
       '</div>' +
+      (it.agent ? agentVerdictHtml(code, it.agent) : '') +
       '<div class="grid2" style="margin-top:8px">' +
-        '<div><label>适用性</label><select data-f="applicability" title="适用性">'+appOptions(it.applicability)+'</select></div>' +
-        '<div><label>是否具备制度</label><label class="pick"><input type="checkbox" data-f="hasPolicy" '+(it.hasPolicy?'checked':'')+'>' +
+        '<div><label>适用性</label><select data-f="applicability" title="适用性"'+(can?'':' disabled')+'>'+appOptions(it.applicability)+'</select></div>' +
+        '<div><label>是否具备制度</label><label class="pick"><input type="checkbox" data-f="hasPolicy" '+(it.hasPolicy?'checked':'')+(can?'':' disabled')+'>' +
           '<span class="pick-name">已具备对应制度</span></label></div>' +
-        '<div><label>实际值</label><input data-f="actualValue" value="'+attr(it.actualValue||'')+'" placeholder="如 覆盖率 85%"></div>' +
-        '<div><label>证据（每行一条文件或说明）</label><textarea data-f="evidence" rows="2" placeholder="每行一条">'+attr(evText(it.evidence))+'</textarea></div>' +
+        '<div><label>实际值</label><input data-f="actualValue" value="'+attr(it.actualValue||'')+'" placeholder="如 覆盖率 85%"'+(can?'':' disabled')+'></div>' +
+        '<div><label>证据（每行一条文件或说明）</label><textarea data-f="evidence" rows="2" placeholder="每行一条"'+(can?'':' disabled')+'>'+attr(evText(it.evidence))+'</textarea></div>' +
       '</div>' +
-      '<label>备注</label><textarea data-f="note" rows="2">'+attr(it.note||'')+'</textarea>' +
+      '<label>备注</label><textarea data-f="note" rows="2"'+(can?'':' disabled')+'>'+attr(it.note||'')+'</textarea>' +
       '<div class="row" style="margin-top:8px">' +
-        '<button data-act="save-item" data-code="'+attr(code)+'" title="保存该检查项录入">保存录入项</button>' +
-        '<button class="ghost" data-act="ai-match" data-code="'+attr(code)+'" title="调用 AI 佐证匹配">AI 佐证匹配</button>' +
+        (can ? '<button data-act="save-item" data-code="'+attr(code)+'" title="保存该检查项录入">保存录入项</button>' +
+          '<button class="ghost" data-act="ai-match" data-code="'+attr(code)+'" title="调用 AI 佐证匹配">AI 佐证匹配</button>' +
+          '<button class="ghost" data-act="agent-run-one" data-code="'+attr(code)+'" title="仅对本项发起智能体取证研判">智能体执行本项</button>'
+          : '<span class="muted">你非该任务相关人，仅可查看</span>') +
       '</div>' +
       '<div class="dz-aiout" data-aio="'+attr(code)+'"></div>' +
     '</div>';
+  }
+
+  // 智能体逐项研判详情（可折叠）：结论/置信度/要素判定/取证文件/差距与整改建议
+  function agentVerdictHtml(code, a){
+    const els = (a.elements||[]).map(e =>
+      '<tr><td>'+attr(e.code||'')+'</td><td>'+DZ.resultBadge(e.verdict==='missing'||e.verdict==='manual'?'supplement':e.verdict)+'</td>' +
+      '<td>'+attr((e.evidenceFiles||[]).join('、')||'—')+'</td><td class="muted">'+attr(e.reason||'')+'</td></tr>').join('');
+    return '<details style="margin-top:6px"'+(a.result!=='pass'?' open':'')+'>' +
+      '<summary class="muted">智能体研判：'+attr(a.summary||'') +
+      (a.confidence!=null? '（置信 '+Math.round(a.confidence*100)+'%）':'') +
+      (a.readFiles&&a.readFiles.length? '　取证 '+a.readFiles.length+' 份文件':'')+'</summary>' +
+      (els? '<div class="dz-table-wrap"><table><thead><tr><th>要素</th><th>判定</th><th>证据文件</th><th>理由</th></tr></thead><tbody>'+els+'</tbody></table></div>':'') +
+      ((a.gaps||[]).length? '<p class="muted">差距：'+attr(a.gaps.join('；'))+'</p>':'') +
+      ((a.remediation||[]).length? '<p class="muted">建议：'+attr(a.remediation.join('；'))+'</p>':'') +
+      (a.error? DZ.banner('warn','智能体调用异常：'+a.error):'') +
+    '</details>';
   }
 
   function renderAiResult(res){
@@ -738,7 +862,6 @@
   // ---- 子页签：证据与签署 ----
   function evidenceBody(){
     const codeOpts = S.items.map(it => '<option value="'+attr(it.checkCode)+'">'+attr(it.checkCode)+' · '+attr(lineLabelOf(it.lineCode))+'</option>').join('');
-    const acctOpts = activeAcctOptions();
     const evRows = S.evidence.length ? '<div class="dz-table-wrap"><table><thead><tr><th>检查项</th><th>文件</th><th>大小</th><th>文件指纹</th><th>上传人</th><th>时间</th></tr></thead><tbody>' +
       S.evidence.map(e => '<tr><td><span class="dz-tag-soft">'+attr(e.checkCode||'—')+'</span></td>' +
         '<td><span class="dz-file-name">'+attr(e.fileName)+'</span><div class="dz-file-meta">'+attr(e.storageRef||'')+'</div></td>' +
@@ -753,35 +876,51 @@
         '<td>'+(s.decision==='reject'?DZ.badge('bad','驳回'):DZ.badge('ok','通过'))+'</td>' +
         '<td>'+attr(s.comment||'—')+'</td><td>'+DZ.date(s.signedAt)+'</td></tr>').join('') +
       '</tbody></table></div>' : DZ.empty('暂无签署记录');
-    const isSubmitter = !!(so.submitterAccount && S.session && so.submitterAccount === S.session.account);
-    const roleOpts = Object.keys(S.roles).map(function(k){
-      return '<option value="'+attr(k)+'">'+attr(S.roles[k])+'</option>';
-    }).join('');
+    const isSubmitter = !!(so.submitterAccount && S.session && so.submitterAccount === myAcct());
+    const canWrite = canWriteTask(S.detail);
+    const canSign = canSignoff() && !isSubmitter && _isRelatedToTask(S.detail, myAcct());
+    const myRole = ((sess().roles||[])[0]) || '';
+
+    const signForm = !canSign
+      ? (isSubmitter
+          ? DZ.banner('warn', '当前登录人即为提交经办人，按职责分离（SoD）不可自签；请由复核角色账号登录后签署。')
+          : (!canSignoff()
+              ? DZ.banner('warn', '当前登录角色无「复核签署」权限。签署须由具备复核权限的相关人（右上角切换账号）执行。')
+              : DZ.banner('warn', '当前登录人非该任务相关人，无权签署。')))
+      : '<div class="grid2" style="margin-top:8px">' +
+          '<div><label>签署人（当前登录）</label><input value="'+attr(sess().displayName||myAcct())+'" disabled></div>' +
+          '<div><label>签署角色</label><input value="'+attr(roleName(myRole))+'" disabled></div>' +
+          '<div><label>决定</label><select id="so_decision" title="签署决定"><option value="approve">通过</option><option value="reject">驳回</option></select></div>' +
+          '<div><label>意见</label><input id="so_comment" placeholder="如 复核通过，同意闭环"></div>' +
+        '</div>' +
+        '<div class="row" style="margin-top:8px"><button data-act="signoff" title="提交签署">提交签署</button></div>';
 
     return '<div class="card"><h3>证据登记</h3>' +
-        '<div class="grid2">' +
+        (canWrite ? '<div class="grid2">' +
           '<div><label>检查项</label><select id="ev_code" title="关联检查项">'+(codeOpts||'<option value="">（无检查项）</option>')+'</select></div>' +
           '<div><label>文件名 *</label><input id="ev_name" placeholder="如 访问控制日志截图.png"></div>' +
           '<div><label>大小（字节）</label><input id="ev_size" type="number" placeholder="如 88421" value="88421"></div>' +
           '<div><label>文件指纹（可留空自动生成）</label><input id="ev_hash" placeholder="留空则按文件内容自动生成"></div>' +
-          '<div><label>上传人</label><select id="ev_by" title="上传人">'+acctOpts+'</select></div>' +
+          '<div><label>上传人（当前登录）</label><input value="'+attr(sess().displayName||myAcct())+'" disabled></div>' +
         '</div>' +
-        '<div class="row" style="margin-top:10px"><button data-act="add-evidence" title="登记证据元数据">登记证据</button><span id="ev_msg" class="muted"></span></div>' +
+        '<div class="row" style="margin-top:10px"><button data-act="add-evidence" title="登记证据元数据">登记证据</button><span id="ev_msg" class="muted"></span></div>'
+        : DZ.banner('warn', '你非该任务负责人/协办，仅可查看证据，不能登记。')) +
         '<h4>证据列表（'+S.evidence.length+'）</h4>'+evRows +
       '</div>' +
       '<div class="card"><h3>签署与复核</h3>' +
-        '<div class="muted">提交人（经办）：'+attr(acctName(so.submitterAccount))+'</div>' +
-        (isSubmitter ? DZ.banner('warn', '当前账号即为提交人，直接签署将被拦截；请切换到非提交人账号后再签署。') : '') +
-        '<div class="grid2" style="margin-top:8px">' +
-          '<div><label>签署账号</label><select id="so_account" title="签署账号">'+acctOpts+'</select></div>' +
-          '<div><label>角色</label><select id="so_role" title="签署角色">'+(roleOpts||'<option value="">—</option>')+'</select></div>' +
-          '<div><label>决定</label><select id="so_decision" title="签署决定"><option value="approve">通过</option><option value="reject">驳回</option></select></div>' +
-          '<div><label>意见</label><input id="so_comment" placeholder="如 复核通过，同意闭环"></div>' +
-        '</div>' +
-        '<div class="row" style="margin-top:8px"><button data-act="signoff" title="提交签署">提交签署</button></div>' +
+        '<div class="muted">提交人（经办）：'+attr(acctName(so.submitterAccount))+'　｜　签署恒以当前登录身份进行，不可代签。</div>' +
+        signForm +
         '<div id="so_msg" style="margin-top:10px"></div>' +
         '<h4>签署记录</h4>'+signRows +
       '</div>';
+  }
+  // 前端相关人判定（与后端 _is_related 同口径，用于签署按钮显隐）
+  function _isRelatedToTask(t, acct){
+    if (!t || !acct) return false;
+    if (isSysAdmin()) return true;
+    if (acct === t.owner || acct === t.createdBy) return true;
+    if ((t.assignees||[]).indexOf(acct) >= 0) return true;
+    return true; // 能进入详情即已通过后端可见性校验，此处放行由后端最终裁定
   }
 
   function activeAcctOptions(){
@@ -806,7 +945,7 @@
 
     box.innerHTML =
       (S.createdTaskId
-        ? DZ.banner('ok', '任务已创建，可前往「执行自查」查看') +
+        ? DZ.banner('ok', '任务已创建：若负责人/协办是你，请到「执行自查」处理；若指派给他人，任务已流转至对方待办，可在「复查复检」「历史审计」跟踪。') +
           '<div class="row" style="margin-bottom:12px"><button data-act="goto-tasks" title="前往执行自查">前往执行自查</button></div>'
         : '') +
       '<div class="card">' +
@@ -825,11 +964,13 @@
         '</div>' +
         '<label>自查范围（条线）</label>' +
         '<div class="pick-list">'+(linePicks||'<span class="muted">该行业未定义条线</span>')+'</div>' +
-        '<div class="row">' +
-          '<button data-act="create-task" title="创建自查任务">创建任务</button>' +
-          '<button class="ghost" data-act="goto-tasks" title="前往执行自查">前往执行自查</button>' +
-          '<span id="nt_msg" class="muted"></span>' +
-        '</div>' +
+        (hasCap('selfcheck.create') || isSysAdmin()
+          ? '<div class="row">' +
+              '<button data-act="create-task" title="创建自查任务">创建任务</button>' +
+              '<button class="ghost" data-act="goto-tasks" title="前往执行自查">前往执行自查</button>' +
+              '<span id="nt_msg" class="muted"></span>' +
+            '</div>'
+          : DZ.banner('warn', '当前登录角色无「立项创建」权限（须牵头部门/管理角色）。可在右上角切换为牵头账号（如 王总）后创建。')) +
       '</div>';
   }
 
@@ -863,30 +1004,37 @@
       '</div>';
   }
 
-  // 1.2 现有档案清单（只读参考 + 切换查看清单）
+  // 1.2 现有档案清单（只读参考 + 切换查看清单 + 管理员删除）
   function industryListCard(){
     const list = S.industries || [];
+    const canDel = isSysAdmin() || hasCap('admin.role') || hasCap('kb.publish');
+    const opHead = canDel ? '<th>操作</th>' : '';
     const rows = list.map(function(p){
       const on = p.industry === S.selIndustry;
+      const opTd = '<td><button class="ghost" data-act="pick-profile" data-industry="' + attr(p.industry) + '" ' +
+          'title="查看该行业清单" aria-label="查看 ' + attr(p.name) + ' 清单">查看清单</button>' +
+          (canDel ? '<button class="ghost" data-act="del-industry" data-industry="' + attr(p.industry) + '" ' +
+             'style="margin-left:6px;color:#c0392b" title="删除该行业档案">删除</button>' : '') +
+          '</td>';
       return '<tr' + (on ? ' class="on"' : '') + '>' +
         '<td>' + (on ? '<b>' + attr(p.name) + '</b>' : attr(p.name)) + '</td>' +
         '<td><span class="dz-tag-soft">' + attr(INDUSTRY_LABEL[p.industry] || p.industry) + '</span></td>' +
         '<td>' + (orgTypesOf(p).map(x => DZ.pill(x)).join(' ') || '—') + '</td>' +
         '<td>' + DZ.number((p.lines || []).length) + '</td>' +
         '<td>' + ((p.docFocus || []).map(x => '<span class="dz-tag-soft">' + attr(DOC_LABEL[x] || x) + '</span>').join(' ') || '—') + '</td>' +
-        '<td><button class="ghost" data-act="pick-profile" data-industry="' + attr(p.industry) + '" ' +
-          'title="查看该行业清单" aria-label="查看 ' + attr(p.name) + ' 清单">查看清单</button></td>' +
+        opTd +
       '</tr>';
     }).join('');
+    const colSpan = canDel ? 6 : 5;
     return '<div class="card">' +
         '<div class="row" style="justify-content:space-between">' +
           '<h3>现有行业档案（' + DZ.number(list.length) + '）</h3>' +
           '<button class="ghost" data-act="reload-industries" title="重新查询行业档案">查询</button>' +
         '</div>' +
         '<div class="dz-table-wrap"><table><thead><tr>' +
-          '<th>行业名称</th><th>行业代码</th><th>机构类型</th><th>条线数</th><th>文号侧重</th><th>操作</th>' +
+          '<th>行业名称</th><th>行业代码</th><th>机构类型</th><th>条线数</th><th>文号侧重</th>' + opHead +
         '</tr></thead><tbody>' +
-          (rows || '<tr><td colspan="6" class="muted">暂无行业档案，请在上方创建</td></tr>') +
+          (rows || '<tr><td colspan="' + colSpan + '" class="muted">暂无行业档案，请在上方创建</td></tr>') +
         '</tbody></table></div>' +
       '</div>';
   }
@@ -1274,6 +1422,10 @@
       else if (act === 'open-precheck') openPrecheck();
       else if (act === 'save-item') onSaveItem(t.getAttribute('data-code'), t);
       else if (act === 'ai-match') onAiMatch(t.getAttribute('data-code'), t);
+      else if (act === 'agent-run-all') onAgentRun(null, t);
+      else if (act === 'agent-run-one') onAgentRun(t.getAttribute('data-code'), t);
+      else if (act === 'agent-report') onAgentReport();
+      else if (act === 'del-industry') onDelIndustry(t.getAttribute('data-industry'), t);
       else if (act === 'reload-items') reloadDetail();
       else if (act === 'preview-assign') onPreviewAssign(t);
       else if (act === 'dispatch-assign') onDispatchAssign(t);
@@ -1420,13 +1572,23 @@
   function onGotoTasks(){
     const id = S.createdTaskId;
     S.tab = 'run';
-    if (id) S.selTaskId = id;
     renderTabs();
-    renderPane();
-    if (id){
-      S.createdTaskId = null;
-      onOpenTask(id);
-    }
+    loadTasks().then(function(){
+      const mine = id && (S.tasks||[]).some(t => t.taskId === id);
+      if (mine){
+        S.createdTaskId = null;
+        S.selTaskId = id;
+        renderPane();
+        onOpenTask(id);
+      } else {
+        // 任务已流转给被指派人：创建人待办中不可见（各层级仅见本级任务）
+        S.selTaskId = null;
+        renderPane();
+        const box = $('#dsc_pane');
+        if (box && id) box.insertAdjacentHTML('afterbegin',
+          DZ.banner('ok', '任务已创建并流转至被指派人的「执行自查」待办；你作为牵头人可在「复查复检」「历史审计」跟踪其进展。'));
+      }
+    });
   }
   function openPrecheck(){
     if (typeof window.showView === 'function') window.showView('selfcheck');
@@ -1493,7 +1655,10 @@
     }
     S.createdTaskId = res && res.taskId ? res.taskId : null;
     S.filterIndustry = ''; S.filterCycle = ''; S.filterLine = ''; S.keyword = '';
-    DZ.toast('任务已创建，可前往「执行自查」查看', 'ok');
+    const owner = body.owner;
+    const mine = myAcct() === owner || assignees.indexOf(myAcct()) >= 0;
+    DZ.toast(mine ? '任务已创建，可前往「执行自查」处理'
+                  : '任务已创建并流转至「' + acctName(owner) + '」的执行待办', 'ok');
     renderPane();
     loadTasks().then(function(){ if (S.tab === 'run') renderPane(); });
   }
@@ -1541,6 +1706,51 @@
       return;
     }
     out.innerHTML = renderAiResult(res);
+  }
+
+  // ---- 智能体逐项自动执行 ----
+  async function onAgentRun(code, btn){
+    if (!S.selTaskId) return;
+    if (!canWriteTask(S.detail)){ DZ.toast('仅任务负责人/协办可发起智能体执行', 'warn'); return; }
+    if (S.agentRun && S.agentRun.status === 'running'){ DZ.toast('已有执行进行中，请稍候', 'warn'); return; }
+    setBtnBusy(btn, true, '提交智能体…');
+    // 拉取默认目录与文号（首次）
+    if (!S.agentDir){
+      const cfg = await DZ.get(API.agentConfig(S.selTaskId), { delay:false });
+      if (cfg && !cfg.error) S.agentDir = cfg.defaultDir || '';
+    }
+    const dir = (($('ag_dir')||{}).value || S.agentDir || '').trim();
+    const body = { dir: dir };
+    if (code) body.codes = [code];
+    const res = await DZ.post(API.agentRun(S.selTaskId), body);
+    setBtnBusy(btn, false);
+    if (res && res.error){ DZ.toast(res.error.message || '发起失败', 'bad'); return; }
+    S.agentDir = dir;
+    DZ.toast(code ? ('已提交检查项 '+code+'，智能体取证中…') : '已提交全部检查项，智能体逐项执行中…', 'ok');
+    S.agentRun = { runId: res.runId, status:'running', done:0, total:res.total||0, dir:dir,
+                   startedAt:new Date().toISOString() };
+    startAgentPoll();
+    renderSub();
+  }
+  function onAgentReport(){
+    const rid = S.agentRun && S.agentRun.runId;
+    if (!rid){ DZ.toast('暂无可导出的智能体执行记录', 'warn'); return; }
+    window.open(API.agentRunGet(rid) + '/report.pdf', '_blank');
+  }
+
+  // ---- 行业档案删除 ----
+  async function onDelIndustry(code, btn){
+    if (!code) return;
+    if (!confirm('确认删除行业档案「'+code+'」？删除后不可恢复。')) return;
+    setBtnBusy(btn, true, '删除中…');
+    const res = await DZ.del(API.industryDel(code));
+    setBtnBusy(btn, false);
+    if (res && res.error){ DZ.toast(res.error.message || '删除失败', 'bad'); return; }
+    DZ.toast('行业档案已删除', 'ok');
+    if (S.selIndustry === code){ S.selIndustry = ''; S.templatesKey = ''; }
+    await loadIndustries();
+    await refreshTemplates();
+    renderPane();
   }
 
   // ---- 责任分配 ----
@@ -1644,8 +1854,7 @@
       checkCode: ($('ev_code')||{}).value || null,
       fileName: name,
       size: Number(($('ev_size')||{}).value || 0) || 0,
-      contentHash: (($('ev_hash')||{}).value || '').trim() || undefined,
-      uploadedBy: ($('ev_by')||{}).value || (S.session && S.session.account)
+      contentHash: (($('ev_hash')||{}).value || '').trim() || undefined
     };
     setBtnBusy(btn, true, '登记中…');
     const res = await DZ.post(API.evidence(S.selTaskId), body);
@@ -1664,8 +1873,6 @@
   async function onSignoff(btn){
     const msg = $('so_msg');
     const body = {
-      account: ($('so_account')||{}).value || (S.session && S.session.account),
-      role: ($('so_role')||{}).value || '',
       decision: ($('so_decision')||{}).value || 'approve',
       comment: (($('so_comment')||{}).value || '').trim()
     };

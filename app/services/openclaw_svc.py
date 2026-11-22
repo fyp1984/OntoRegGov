@@ -52,6 +52,18 @@ def _ensure_config() -> None:
         pass
 
 
+def sync_llm_from_settings() -> bool:
+    """把设置页保存的 LLM 配置同步进 openclaw.json（gateway 热重载，免重启生效）。
+
+    调用点：平台启动预热线程、/api/settings/llm 保存后。永不抛错。"""
+    try:
+        _ensure_config()
+        from .openclaw_config import sync_llm_from_settings as _sync
+        return _sync(OC_HOME)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _node_exe() -> str:
     explicit = os.environ.get("OPENCLAW_NODE_BIN", "").strip()
     if explicit and Path(explicit).exists():

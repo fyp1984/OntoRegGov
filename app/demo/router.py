@@ -220,6 +220,57 @@ def _task_or_404(task_id: str):
     return store.q1("SELECT * FROM selfcheck_task WHERE task_id=?", (task_id,))
 
 
+# ---------------- 任务相关人判定（SSO 对接前按预制账号会话鉴权） ----------------
+def _is_related(t: dict, account: str) -> bool:
+    """相关人 = 任务负责人 / 协办 / 创建人，或组织层级可见（牵头/管理视角），或系统管理员。"""
+    if not account:
+        return False
+    if account in (t["owner"], t["created_by"]) or account in _jloads(t["assignees_json"], []):
+        return True
+    roles = _roles_of(account)
+    if "sys_admin" in roles:
+        return True
+    return any(t["task_id"] == v["task_id"] for v in _visible_tasks(account))
+
+
+def _task_access(task_id: str, account: str | None = None, need: str = "view"):
+    """统一任务级鉴权。need: view=相关人可见 / write=负责人·协办·创建人 /
+    manage=负责人·创建人·牵头或管理角色（下发、签署、复检、删档类动作）。
+    通过返回任务行；不通过返回错误信封（调用方直接 return）。"""
+    guard = _require_auth()
+    if guard:
+        return guard
+    acc = account or _current_account()
+    t = _task_or_404(task_id)
+    if not t:
+        return _err("NOT_FOUND", "自查任务不存在", 404)
+    if not _is_related(t, acc):
+        return _err("FORBIDDEN", "非任务相关人，无权查看该任务数据", 403,
+                    {"taskId": task_id, "account": acc})
+    if need == "view":
+        return t
+    roles = _roles_of(acc)
+    if need == "write":
+        ok = (acc in (t["owner"], t["created_by"]) or acc in _jloads(t["assignees_json"], [])
+              or "sys_admin" in roles)
+        if not ok:
+            return _err("FORBIDDEN", "仅任务负责人与协办人可执行该操作", 403,
+                        {"taskId": task_id, "account": acc})
+        return t
+    if need == "manage":
+        ok = ("sys_admin" in roles or acc in (t["owner"], t["created_by"])
+              or any(r in ("l0_lead", "manager", "l1_review") for r in roles))
+        if not ok:
+            return _err("FORBIDDEN", "需负责人/牵头或复核角色方可执行该操作", 403,
+                        {"taskId": task_id, "account": acc, "roles": roles})
+        return t
+    return t
+
+
+def _has_cap(account: str, cap: str) -> bool:
+    return cap in _expand_caps(_roles_of(account))
+
+
 # ===========================================================================
 # 5.1 演示控制
 # ===========================================================================
@@ -818,6 +869,28 @@ def selfcheck_industry_create(body: dict = Body(default=None)):
     return {"profileId": pid, "industry": industry, "name": name, "lineCount": len(lines)}
 
 
+@router.delete("/selfcheck/industries/{industry}")
+def selfcheck_industry_delete(industry: str):
+    """删除行业档案（仅系统管理员/知识运营；档案被任务引用时禁止删除）。"""
+    guard = _require_auth()
+    if guard:
+        return guard
+    acc = _current_account()
+    if not (_has_cap(acc, "admin.role") or _has_cap(acc, "kb.publish")):
+        return _err("FORBIDDEN", "仅平台管理员或知识运营可删除行业档案", 403)
+    prof = store.q1("SELECT * FROM industry_profile WHERE industry=?", (industry,))
+    if not prof:
+        return _err("NOT_FOUND", "行业档案不存在", 404)
+    used = store.q1("SELECT COUNT(*) AS n FROM selfcheck_task WHERE industry=?", (industry,))
+    if used and used["n"]:
+        return _err("VALIDATION_FAILED",
+                    f"该行业已关联 {used['n']} 个自查任务，不能删除；请先处理相关任务", 422)
+    store.x("DELETE FROM industry_profile WHERE profile_id=?", (prof["profile_id"],))
+    _audit(acc, "selfcheck.industry.delete", prof["profile_id"],
+           {"industry": industry, "name": prof["name"]})
+    return {"ok": True, "profileId": prof["profile_id"], "industry": industry}
+
+
 @router.get("/selfcheck/templates")
 def selfcheck_templates(industry: str = "bank", line: str = ""):
     prof = store.q1("SELECT * FROM industry_profile WHERE industry=?", (industry,))
@@ -850,6 +923,11 @@ def selfcheck_templates(industry: str = "bank", line: str = ""):
 @router.post("/selfcheck/tasks")
 def selfcheck_task_create(body: dict = Body(default=None)):
     body = body or {}
+    guard = _require_auth()
+    if guard:
+        return guard
+    if not _has_cap(_current_account(), "selfcheck.create"):
+        return _err("FORBIDDEN", "立项创建自查任务须具备牵头/管理权限（selfcheck.create）", 403)
     if not body.get("industry") or not body.get("orgName"):
         return _err("VALIDATION_FAILED", "行业与机构名称必填", 422)
     tid = "t-live-" + uuid.uuid4().hex[:8]
@@ -866,12 +944,81 @@ def selfcheck_task_create(body: dict = Body(default=None)):
         "start_date": body.get("startDate") or _now()[:10], "end_date": body.get("endDate") or "",
         "created_by": _current_account(), "created_at": _now(), "updated_at": _now()})
     _audit(_current_account(), "selfcheck.create", tid, {"industry": body["industry"]})
-    return {"taskId": tid, "status": "draft"}
+    # 依据行业档案自动生成条线(section)与检查项清单（打通「新建 → 执行」链路）
+    n_items = _materialize_checklist(tid, body["industry"],
+                                     (body.get("scope") or {}).get("lines") or [],
+                                     assignees)
+    _audit(_current_account(), "selfcheck.checklist.materialize", tid, {"items": n_items})
+    return {"taskId": tid, "status": "draft", "itemCount": n_items}
+
+
+def _materialize_checklist(task_id: str, industry: str, lines: list, assignees: list) -> int:
+    """按行业档案条线生成 selfcheck_section 与 selfcheck_item_state（幂等覆盖）。"""
+    prof = store.q1("SELECT * FROM industry_profile WHERE industry=?", (industry,))
+    all_lines = _jloads((prof or {}).get("lines_json"), {}).get("lines", [])
+    if lines:
+        picked = [l for l in all_lines if l.get("code") in lines] or all_lines
+    else:
+        picked = all_lines
+    src = "jg93" if industry == "insurance" else "jg24"
+    checks = seed._real_checks(src)
+    if not checks:
+        return 0
+    t = _task_or_404(task_id) or {}
+    due = t.get("end_date") or ""
+    owner = t.get("owner") or _current_account()
+    store.x("DELETE FROM selfcheck_section WHERE task_id=?", (task_id,))
+    store.x("DELETE FROM selfcheck_item_state WHERE task_id=?", (task_id,))
+    n = 0
+    for i, ln in enumerate(picked):
+        code = ln.get("code") or f"line{i}"
+        store.insert("selfcheck_section", {
+            "section_id": f"sec-{task_id}-{code}", "task_id": task_id,
+            "line_code": code, "line_label": ln.get("label") or code,
+            "owner": (assignees[i % len(assignees)] if assignees else owner),
+            "due_date": due, "status": "pending", "progress": 0})
+    # 条线 × 每线 3 项（与行业化清单模板同构），检查项按真实编号轮转分配
+    per_line = 3
+    for i, ln in enumerate(picked):
+        code = ln.get("code") or f"line{i}"
+        for j in range(per_line):
+            c = checks[(i * per_line + j) % len(checks)]
+            cc = c["checkCode"]
+            store.insert("selfcheck_item_state", {
+                "state_id": f"it-{task_id}-{cc}", "task_id": task_id, "check_code": cc,
+                "line_code": code, "applicability": "applicable", "status": "supplement",
+                "owner": (assignees[j % len(assignees)] if assignees else owner),
+                "has_policy": 0, "evidence_json": "[]", "actual_value": None,
+                "note": "任务创建时按行业档案自动生成", "updated_at": _now()})
+            n += 1
+    return n
 
 
 @router.get("/selfcheck/tasks")
-def selfcheck_task_list(account: str = "", industry: str = "", status: str = ""):
-    tasks = _visible_tasks(account or None)
+def selfcheck_task_list(account: str = "", industry: str = "", status: str = "",
+                        scope: str = ""):
+    """任务列表。scope 视角（docs 三步主链：各层级仅见本级任务）：
+    run      = 执行侧待办：仅我是负责人/协办（牵头创建指派后流转执行，创建人不再混排）；
+    recheck/history = 管理侧复核视角：组织层级可见 ∪ 我负责/协办（并集去重）。
+    account 参数仅系统管理员可用（演示代查），其他人一律按会话身份。"""
+    cur = _current_account()
+    if account and account != cur and "sys_admin" not in _roles_of(cur):
+        return _err("FORBIDDEN", "仅系统管理员可按他人账号查询任务", 403)
+    acc = account or cur
+    all_tasks = store.q("SELECT * FROM selfcheck_task ORDER BY created_at DESC")
+    if scope == "run":
+        if "sys_admin" in _roles_of(acc):
+            tasks = all_tasks   # 平台管理员演示便利：可见全部
+        else:
+            tasks = [t for t in all_tasks
+                     if acc == t["owner"] or acc in _jloads(t["assignees_json"], [])]
+    else:
+        tasks = _visible_tasks(acc)
+        if scope in ("recheck", "history"):
+            ids = {t["task_id"] for t in tasks}
+            tasks = tasks + [t for t in all_tasks
+                             if t["task_id"] not in ids
+                             and (acc == t["owner"] or acc in _jloads(t["assignees_json"], []))]
     if industry:
         tasks = [t for t in tasks if t["industry"] == industry]
     if status:
@@ -888,9 +1035,9 @@ def selfcheck_task_list(account: str = "", industry: str = "", status: str = "")
 
 @router.get("/selfcheck/tasks/{task_id}")
 def selfcheck_task_detail(task_id: str):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     sections = store.q("SELECT * FROM selfcheck_section WHERE task_id=? ORDER BY section_id", (task_id,))
     items = store.q("SELECT status FROM selfcheck_item_state WHERE task_id=?", (task_id,))
     n = len(items)
@@ -900,6 +1047,7 @@ def selfcheck_task_detail(task_id: str):
     verdict = _verdict(by, n)
     return {"taskId": t["task_id"], "industry": t["industry"], "orgName": t["org_name"],
             "orgNodeId": t["org_node_id"], "cycle": t["cycle"], "owner": t["owner"],
+            "createdBy": t["created_by"],
             "assignees": _jloads(t["assignees_json"], []), "scope": _jloads(t["scope_json"], {}),
             "stage": t["stage"], "topic": t["topic"], "status": t["status"],
             "progress": t["progress"], "riskLevel": t["risk_level"],
@@ -933,23 +1081,46 @@ def _verdict(by: dict, total: int) -> dict:
 
 @router.get("/selfcheck/tasks/{task_id}/items")
 def selfcheck_items(task_id: str):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rows = store.q("SELECT * FROM selfcheck_item_state WHERE task_id=? ORDER BY check_code", (task_id,))
-    return {"taskId": task_id, "items": [{
-        "checkCode": r["check_code"], "lineCode": r["line_code"], "applicability": r["applicability"],
-        "status": r["status"], "owner": r["owner"], "hasPolicy": bool(r["has_policy"]),
-        "evidence": _jloads(r["evidence_json"], []), "actualValue": r["actual_value"],
-        "note": r["note"], "updatedAt": r["updated_at"]} for r in rows]}
+    # 合并最近一次智能体自动执行的逐项研判详情（供前端展示置信度/理由/取证文件）
+    agent_items = {}
+    try:
+        from . import agent_runner
+        runs = agent_runner.list_runs(task_id)
+        for rid in [r["runId"] for r in runs[:1]]:
+            run = agent_runner.get_run(rid) or {}
+            agent_items = {it.get("checkCode"): it for it in (run.get("items") or [])}
+            agent_items["_run"] = {k: run.get(k) for k in
+                                   ("runId", "status", "done", "total", "startedAt",
+                                    "finishedAt", "error", "dir", "fileCount", "agentId")}
+    except Exception:  # noqa: BLE001 — 展示性合并失败不阻断主数据
+        pass
+    out = []
+    for r in rows:
+        it = {"checkCode": r["check_code"], "lineCode": r["line_code"],
+              "applicability": r["applicability"], "status": r["status"],
+              "owner": r["owner"], "hasPolicy": bool(r["has_policy"]),
+              "evidence": _jloads(r["evidence_json"], []), "actualValue": r["actual_value"],
+              "note": r["note"], "updatedAt": r["updated_at"]}
+        a = agent_items.get(r["check_code"])
+        if a:
+            it["agent"] = {k: a.get(k) for k in
+                           ("result", "confidence", "summary", "elements", "gaps",
+                            "remediation", "missingEvidence", "readFiles", "error")
+                           if a.get(k) is not None}
+        out.append(it)
+    return {"taskId": task_id, "items": out, "agentRun": agent_items.get("_run")}
 
 
 @router.post("/selfcheck/tasks/{task_id}/items")
 def selfcheck_item_update(task_id: str, body: dict = Body(default=None)):
     body = body or {}
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     code = body.get("checkCode")
     if not code:
         return _err("VALIDATION_FAILED", "检查项编号必填", 422)
@@ -970,9 +1141,9 @@ def selfcheck_item_update(task_id: str, body: dict = Body(default=None)):
 
 @router.get("/selfcheck/tasks/{task_id}/verdict")
 def selfcheck_verdict(task_id: str):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     items = store.q("SELECT status FROM selfcheck_item_state WHERE task_id=?", (task_id,))
     by = {}
     for it in items:
@@ -983,9 +1154,9 @@ def selfcheck_verdict(task_id: str):
 
 @router.post("/selfcheck/tasks/{task_id}/items/{check_code}/ai-match")
 def selfcheck_ai_match(task_id: str, check_code: str, body: dict = Body(default=None)):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     h = int(uuid.uuid5(uuid.NAMESPACE_URL, f"{task_id}-{check_code}").hex[:6], 16)
     confidence = round(0.35 + (h % 60) / 100, 2)
     segments = [{"text": f"与检查项 {check_code} 相关的制度条款（演示片段 1）", "source": "db", "score": confidence},
@@ -1012,6 +1183,100 @@ def selfcheck_ai_match(task_id: str, check_code: str, body: dict = Body(default=
            {"confidence": confidence, "routedToHuman": routed})
     return {"checkCode": check_code, "segments": segments, "confidence": confidence,
             "suggestion": suggestion, "routedToHuman": routed, "reason": reason}
+
+
+# ---------------- 智能体逐项自动执行（复用智能预检流水线） ----------------
+@router.get("/selfcheck/tasks/{task_id}/agent-config")
+def agent_task_config(task_id: str):
+    """返回可执行智能体自查的检查项与默认证据目录（供前端预填）。"""
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
+    from . import agent_runner
+    rows = store.q("SELECT check_code FROM selfcheck_item_state WHERE task_id=? ORDER BY check_code",
+                   (task_id,))
+    return {"taskId": task_id, "codes": [r["check_code"] for r in rows],
+            "defaultDir": agent_runner.DEFAULT_EVIDENCE_DIR,
+            "doc": "jg93" if t["industry"] == "insurance" else "jg24"}
+
+
+@router.post("/selfcheck/tasks/{task_id}/agent-run")
+def agent_task_run(task_id: str, body: dict = Body(default=None)):
+    """发起智能体逐项自动执行：codes 指定检查项（空=全部），dir 证据目录（空=默认）。"""
+    body = body or {}
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
+    from . import agent_runner
+    codes = body.get("codes") or []
+    if not codes:
+        codes = [r["check_code"] for r in store.q(
+            "SELECT check_code FROM selfcheck_item_state WHERE task_id=? ORDER BY check_code",
+            (task_id,))]
+    if not codes:
+        return _err("VALIDATION_FAILED", "该任务没有可执行的检查项，请先在「新建自查任务」生成清单", 422)
+    # 越权保护：只允许执行本任务清单内的检查项
+    allowed = {r["check_code"] for r in store.q(
+        "SELECT check_code FROM selfcheck_item_state WHERE task_id=?", (task_id,))}
+    codes = [c for c in codes if c in allowed]
+    if not codes:
+        return _err("VALIDATION_FAILED", "所选检查项不属于该任务清单", 422)
+    run = agent_runner.start(task_id, codes,
+                             directory=body.get("dir") or "",
+                             doc=body.get("doc") or ("jg93" if t["industry"] == "insurance" else "jg24"),
+                             user_key="u:" + _current_account())
+    if run.get("error"):
+        return _err("FORBIDDEN", run["error"], 409, {"runId": run.get("runId")})
+    _audit(_current_account(), "selfcheck.agent.run", task_id,
+           {"runId": run["runId"], "items": len(codes), "dir": run["dir"]})
+    return {"runId": run["runId"], "status": run["status"], "total": run["total"],
+            "dir": run["dir"]}
+
+
+@router.get("/selfcheck/tasks/{task_id}/agent-run")
+def agent_task_run_latest(task_id: str):
+    """查询该任务最近一次智能体执行（含进行中进度）。"""
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
+    from . import agent_runner
+    runs = agent_runner.list_runs(task_id)
+    if not runs:
+        return {"taskId": task_id, "run": None}
+    run = agent_runner.get_run(runs[0]["runId"])
+    return {"taskId": task_id, "run": run}
+
+
+@router.get("/selfcheck/agent-runs/{run_id}")
+def agent_run_get(run_id: str):
+    from . import agent_runner
+    run = agent_runner.get_run(run_id)
+    if not run:
+        return _err("NOT_FOUND", "执行记录不存在", 404)
+    t = _task_access(run["taskId"])
+    if isinstance(t, JSONResponse):
+        return t
+    return run
+
+
+@router.get("/selfcheck/agent-runs/{run_id}/report.pdf")
+def agent_run_report_pdf(run_id: str):
+    """任务级智能体执行 → 复用智能预检 PDF 报告器导出（逐项判定+理由+取证轨迹）。"""
+    from . import agent_runner
+    run = agent_runner.get_run(run_id)
+    if not run:
+        return _err("NOT_FOUND", "执行记录不存在", 404)
+    t = _task_access(run["taskId"])
+    if isinstance(t, JSONResponse):
+        return t
+    try:
+        from ..services import selfcheck_ai, selfcheck_report_pdf
+        data = selfcheck_report_pdf.build_pdf(run, selfcheck_ai.summarize(run))
+    except Exception as e:  # noqa: BLE001 — 永不 5xx：降级为 JSON 提示
+        return _err("DEPENDENCY_DOWN", f"PDF 生成失败：{str(e)[:200]}", 503)
+    from fastapi.responses import Response as _R
+    return _R(content=data, media_type="application/pdf",
+              headers={"Content-Disposition": f'attachment; filename="task-agent-{run_id}.pdf"'})
 
 
 # ===========================================================================
@@ -1062,9 +1327,9 @@ def _assignment_preview(task_id: str, body: dict) -> dict:
 
 @router.get("/selfcheck/tasks/{task_id}/assignments")
 def assignments_get(task_id: str):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     batches = store.q("SELECT * FROM assignment_batch WHERE task_id=? ORDER BY confirmed_at DESC",
                       (task_id,))
     cur = batches[0] if batches else None
@@ -1090,16 +1355,18 @@ def assignments_get(task_id: str):
 
 @router.post("/selfcheck/tasks/{task_id}/assignments/preview")
 def assignments_preview(task_id: str, body: dict = Body(default=None)):
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="manage")
+    if isinstance(t, JSONResponse):
+        return t
     return _assignment_preview(task_id, body or {})
 
 
 @router.patch("/selfcheck/tasks/{task_id}/assignments/{check_code}")
 def assignments_override(task_id: str, check_code: str, body: dict = Body(default=None)):
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="manage")
+    if isinstance(t, JSONResponse):
+        return t
     cur = store.q1("SELECT * FROM assignment_batch WHERE task_id=? ORDER BY confirmed_at DESC LIMIT 1",
                    (task_id,))
     if not cur:
@@ -1118,9 +1385,10 @@ def assignments_override(task_id: str, check_code: str, body: dict = Body(defaul
 @router.post("/selfcheck/tasks/{task_id}/assignments/dispatch")
 def assignments_dispatch(task_id: str, body: dict = Body(default=None)):
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
-    confirmed_by = body.get("confirmedBy") or _current_account()
+    t = _task_access(task_id, need="manage")
+    if isinstance(t, JSONResponse):
+        return t
+    confirmed_by = _current_account()   # 以会话身份为准，不接受冒名传入
     preview = _assignment_preview(task_id, body)
     batch_id = "batch-" + task_id + "-" + uuid.uuid4().hex[:6]
     store.insert("assignment_batch", {
@@ -1140,8 +1408,9 @@ def assignments_dispatch(task_id: str, body: dict = Body(default=None)):
 # ===========================================================================
 @router.get("/selfcheck/tasks/{task_id}/evidence")
 def evidence_list(task_id: str):
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rows = store.q("SELECT * FROM inspection_evidence WHERE task_id=? ORDER BY uploaded_at DESC",
                    (task_id,))
     return {"taskId": task_id, "evidence": [{
@@ -1153,8 +1422,9 @@ def evidence_list(task_id: str):
 @router.post("/selfcheck/tasks/{task_id}/evidence")
 def evidence_create(task_id: str, body: dict = Body(default=None)):
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     if not body.get("fileName"):
         return _err("VALIDATION_FAILED", "文件名必填", 422)
     run = store.q1("SELECT run_id FROM inspection_run WHERE task_id=? ORDER BY ran_at DESC LIMIT 1",
@@ -1172,8 +1442,9 @@ def evidence_create(task_id: str, body: dict = Body(default=None)):
 
 @router.get("/selfcheck/tasks/{task_id}/signoff")
 def signoff_list(task_id: str):
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rows = store.q("SELECT * FROM inspection_signoff WHERE task_id=? ORDER BY signed_at DESC",
                    (task_id,))
     latest = store.q1("SELECT submitter_account FROM inspection_run WHERE task_id=? "
@@ -1187,13 +1458,18 @@ def signoff_list(task_id: str):
 
 @router.post("/selfcheck/tasks/{task_id}/signoff")
 def signoff_create(task_id: str, body: dict = Body(default=None)):
-    guard = _require_auth()
-    if guard:
-        return guard
+    t0 = _task_access(task_id, need="manage")
+    if isinstance(t0, JSONResponse):
+        return t0
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
-    account = body.get("account") or _current_account()
+    account = _current_account()   # 签署人恒为会话身份，不接受代签指定
+    # 签署人资格：须为任务相关人且具备复核签署能力（角色分离第一道）
+    if not _is_related(t0, account):
+        return _err("FORBIDDEN", "签署人须为该任务相关人（负责人/协办/创建人或上级牵头）", 403,
+                    {"signer": account})
+    if not _has_cap(account, "selfcheck.signoff"):
+        return _err("FORBIDDEN", "签署人角色不具备「复核签署」权限", 403,
+                    {"signer": account, "roles": _roles_of(account)})
     run = store.q1("SELECT run_id,submitter_account FROM inspection_run WHERE task_id=? "
                    "ORDER BY ran_at DESC LIMIT 1", (task_id,))
     # ---- 职责分离强校验：经办与复核不得为同一账号 ----
@@ -1219,8 +1495,9 @@ def signoff_create(task_id: str, body: dict = Body(default=None)):
 # ===========================================================================
 @router.get("/selfcheck/tasks/{task_id}/findings")
 def findings_list(task_id: str):
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rows = store.q("SELECT * FROM selfcheck_finding WHERE task_id=? ORDER BY created_at DESC",
                    (task_id,))
     out = []
@@ -1240,8 +1517,9 @@ def findings_list(task_id: str):
 @router.post("/selfcheck/tasks/{task_id}/findings")
 def findings_create(task_id: str, body: dict = Body(default=None)):
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     if not body.get("checkCode") or not body.get("problem"):
         return _err("VALIDATION_FAILED", "检查项编号与问题描述必填", 422)
     fid = "f-" + uuid.uuid4().hex[:8]
@@ -1259,8 +1537,9 @@ def findings_create(task_id: str, body: dict = Body(default=None)):
 @router.post("/selfcheck/tasks/{task_id}/remediations")
 def remediations_create(task_id: str, body: dict = Body(default=None)):
     body = body or {}
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     fid = body.get("findingId")
     if not fid:
         return _err("VALIDATION_FAILED", "问题编号必填", 422)
@@ -1284,7 +1563,10 @@ def remediations_update(remediation_id: str, body: dict = Body(default=None)):
     row = store.q1("SELECT * FROM remediation_task WHERE remediation_id=?", (remediation_id,))
     if not row:
         return _err("NOT_FOUND", "整改任务不存在", 404)
-    actor = body.get("actor") or _current_account()
+    t = _task_access(row["task_id"], need="write")
+    if isinstance(t, JSONResponse):
+        return t
+    actor = _current_account()   # 以会话身份为准
     store.x("UPDATE remediation_task SET status=?,evidence_ref=?,updated_at=? WHERE remediation_id=?",
             (body.get("status") or row["status"], body.get("evidenceRef") or row["evidence_ref"],
              _now(), remediation_id))
@@ -1294,9 +1576,9 @@ def remediations_update(remediation_id: str, body: dict = Body(default=None)):
 
 @router.post("/selfcheck/tasks/{task_id}/recheck")
 def recheck_run(task_id: str):
-    t = _task_or_404(task_id)
-    if not t:
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id, need="write")
+    if isinstance(t, JSONResponse):
+        return t
     run_id = f"run-{task_id}-recheck"
     store.insert("inspection_run", {
         "run_id": run_id, "plan_id": t["plan_id"], "task_id": task_id, "run_type": "recheck",
@@ -1318,8 +1600,9 @@ def recheck_run(task_id: str):
 
 @router.get("/selfcheck/tasks/{task_id}/recheck/diff")
 def recheck_diff(task_id: str):
-    if not _task_or_404(task_id):
-        return _err("NOT_FOUND", "自查任务不存在", 404)
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     runs = store.q("SELECT * FROM inspection_run WHERE task_id=? ORDER BY ran_at", (task_id,))
     if len(runs) < 2:
         return _err("NOT_FOUND", "该任务暂无复检运行，无法比对", 404)
@@ -1441,6 +1724,9 @@ def task_report(task_id: str, fmt: str = "json") -> dict:
 
 @router.get("/selfcheck/tasks/{task_id}/report")
 def task_report_ep(task_id: str, fmt: str = "json"):
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rep = task_report(task_id, fmt)
     if not rep:
         return _err("NOT_FOUND", "自查任务不存在", 404)
@@ -1449,6 +1735,9 @@ def task_report_ep(task_id: str, fmt: str = "json"):
 
 @router.get("/selfcheck/tasks/{task_id}/report/md")
 def task_report_md(task_id: str):
+    t = _task_access(task_id)
+    if isinstance(t, JSONResponse):
+        return t
     rep = task_report(task_id)
     if not rep:
         return _err("NOT_FOUND", "自查任务不存在", 404)

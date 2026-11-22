@@ -223,6 +223,8 @@
     'demo.scenario.run':'一键演示执行',
     'selfcheck.create':'创建自查任务','selfcheck.view':'查看自查任务','selfcheck.report':'导出自查报告',
     'selfcheck.item.update':'登记检查项','selfcheck.signoff':'复核签署',
+    'selfcheck.industry.create':'创建行业档案','selfcheck.industry.delete':'删除行业档案',
+    'selfcheck.checklist.materialize':'生成检查项清单','selfcheck.agent.run':'智能体逐项自查',
     'assignment.preview':'责任映射预览','assignment.dispatch':'责任下发','assignment.override':'责任覆盖',
     'evidence.upload':'上传证据',
     'finding.create':'登记问题','remediation.create':'创建整改任务','remediation.update':'更新整改任务',

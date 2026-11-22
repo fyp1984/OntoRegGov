@@ -72,6 +72,7 @@ def _startup():
     def _warm_openclaw():
         try:
             from .services import openclaw_svc
+            openclaw_svc.sync_llm_from_settings()   # 设置页密钥 → 网关配置（热重载）
             openclaw_svc.ensure_running()
         except Exception:  # noqa: BLE001
             pass
@@ -149,6 +150,11 @@ def get_llm_settings():
 def put_llm_settings(payload: dict):
     """保存 LLM 配置。base_url/model 可更新或清空；api_key 非空才更新（不回显明文）。"""
     cfg = settings_store.save_llm(payload)
+    # 同步进 openclaw 智能体网关配置（gateway 监视文件热重载，保存即生效、无需重启）
+    try:
+        openclaw_svc.sync_llm_from_settings()
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": True, "base_url": cfg["base_url"], "model": cfg["model"],
             "api_key_set": cfg["api_key_set"], "api_key_masked": cfg["api_key_masked"],
             "source": cfg["source"], "ui_configured": cfg["ui_configured"]}
@@ -1107,6 +1113,8 @@ try:
     app.include_router(_demo_router)
     from .demo import seed as _demo_seed
     _demo_seed.ensure_seeded()
+    from .demo import agent_runner as _demo_agent_runner
+    _demo_agent_runner.recover_stale()   # 上个进程遗留的 running 智能体执行 → 标记中断
 except Exception as _demo_err:  # noqa: BLE001
     import logging as _logging
     _logging.getLogger(__name__).warning("demo module disabled: %s", _demo_err)
